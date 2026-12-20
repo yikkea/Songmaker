@@ -119,14 +119,14 @@ h2{font-size:16px}
     <h3 class="fxh">Fix a bad microphone</h3>
     <label class="check"><input type="checkbox" id="fxOn" checked> Clean up my voice</label>
     <div class="settings">
-      <label>Remove background noise <output id="fxNoiseOut">40%</output><input id="fxNoise" type="range" min="0" max="100" value="40"></label>
+      <label>Remove background noise <output id="fxNoiseOut">60%</output><input id="fxNoise" type="range" min="0" max="100" value="60"></label>
       <label>Boost quiet voice <output id="fxBoostOut">+0 dB</output><input id="fxBoost" type="range" min="0" max="24" value="0"></label>
     </div>
     <label class="check"><input type="checkbox" id="fxAuto" checked> Make the voice louder automatically</label>
     <label class="check"><input type="checkbox" id="fxRumble" checked> Cut low rumble and wind noise</label>
     <label class="check"><input type="checkbox" id="fxHiss"> Cut hiss and harsh high sounds</label>
     <label class="check"><input type="checkbox" id="fxEven" checked> Even out loud and quiet parts</label>
-    <p class="hint">Noise removal quiets the background between words. Noise right under your voice stays, so record somewhere quiet and close to the mic if you can. Use Preview voice to hear the result.</p>
+    <p class="hint">Noise removal learns what the background sounds like from the quietest moments, so stay silent for about a second when you start recording, then sing or talk. Higher settings remove more noise but can make your voice sound thin. Use Preview voice to hear the result.</p>
     <p id="voiceHint" class="hint">Tap Record voice and sing or talk along with the song. Tap Stop recording when you are done, then press Play to hear everything together. If your voice sounds late, drag Voice timing to the left. A new recording replaces the old one, and it is not saved when you close the page, so download the MP3 first.</p>
     <p id="voiceMsg" class="msg" role="status" aria-live="polite"></p>
   </section>
@@ -669,6 +669,72 @@ function cleanSamples(d,sr,noise,boostDb,auto){
   }
 }
 // CLEAN-END
+
+// SPEC-START
+function makeFFT(N){
+  var levels=Math.round(Math.log(N)/Math.LN2),cs=new Float32Array(N/2),sn=new Float32Array(N/2),rev=new Uint32Array(N),i,j;
+  for(i=0;i<N/2;i++){cs[i]=Math.cos(2*Math.PI*i/N);sn[i]=Math.sin(2*Math.PI*i/N);}
+  for(i=0;i<N;i++){var r=0,x=i;for(j=0;j<levels;j++){r=(r<<1)|(x&1);x>>=1;}rev[i]=r;}
+  return function(re,im,inv){
+    var a,b,size,half,step,k,l,t;
+    for(a=0;a<N;a++){b=rev[a];if(b>a){t=re[a];re[a]=re[b];re[b]=t;t=im[a];im[a]=im[b];im[b]=t;}}
+    for(size=2;size<=N;size<<=1){
+      half=size>>1;step=N/size;
+      for(a=0;a<N;a+=size){
+        for(b=a,k=0;b<a+half;b++,k+=step){
+          l=b+half;
+          var wr=cs[k],wi=inv?sn[k]:-sn[k];
+          var tr=re[l]*wr-im[l]*wi,ti=re[l]*wi+im[l]*wr;
+          re[l]=re[b]-tr;im[l]=im[b]-ti;re[b]+=tr;im[b]+=ti;
+        }
+      }
+    }
+  };
+}
+function spectralDenoise(d,sr,amount){
+  var N=1024,H=256,half=N/2+1,n=d.length;
+  if(amount<=0||n<N*3)return;
+  var fft=makeFFT(N),win=new Float32Array(N),re=new Float32Array(N),im=new Float32Array(N),i,k,f;
+  for(i=0;i<N;i++)win[i]=0.5-0.5*Math.cos(2*Math.PI*i/N);
+  var nF=Math.floor((n-N)/H)+1,en=new Float32Array(nF);
+  for(f=0;f<nF;f++){var e=0,o=f*H;for(i=0;i<N;i+=2){var v=d[o+i]*win[i];e+=v*v;}en[f]=e;}
+  var idx=[];
+  for(f=0;f<nF;f++)if(en[f]>1e-9)idx.push(f);
+  if(idx.length<3)return;
+  idx.sort(function(a,b){return en[a]-en[b];});
+  var take=Math.max(3,Math.round(idx.length*0.1)),noise=new Float32Array(half);
+  for(var t=0;t<take;t++){
+    var o2=idx[t]*H;
+    for(i=0;i<N;i++){re[i]=d[o2+i]*win[i];im[i]=0;}
+    fft(re,im,false);
+    for(k=0;k<half;k++)noise[k]+=(re[k]*re[k]+im[k]*im[k])/take;
+  }
+  var alpha=1.2+2.3*amount,floorG=0.3-0.22*amount;
+  var out=new Float32Array(n),norm=new Float32Array(n),prev=new Float32Array(half),gs=new Float32Array(half);
+  for(k=0;k<half;k++)prev[k]=1;
+  for(f=0;f<nF;f++){
+    var off=f*H;
+    for(i=0;i<N;i++){re[i]=d[off+i]*win[i];im[i]=0;}
+    fft(re,im,false);
+    for(k=0;k<half;k++){
+      var pw=re[k]*re[k]+im[k]*im[k]+1e-12;
+      var g=Math.sqrt(Math.max(0,1-alpha*noise[k]/pw));
+      gs[k]=g<floorG?floorG:g;
+    }
+    for(k=0;k<half;k++){
+      var a0=gs[k>0?k-1:0],a1=gs[k],a2=gs[k<half-1?k+1:half-1];
+      var gm=(a0+2*a1+a2)/4;
+      var gg=gm>prev[k]?gm:prev[k]*0.6+gm*0.4;
+      prev[k]=gg;
+      re[k]*=gg;im[k]*=gg;
+      if(k>0&&k<N/2){re[N-k]=re[k];im[N-k]=-im[k];}
+    }
+    fft(re,im,true);
+    for(i=0;i<N;i++){out[off+i]+=re[i]/N*win[i];norm[off+i]+=win[i]*win[i];}
+  }
+  for(i=0;i<n;i++)d[i]=norm[i]>0.05?out[i]/norm[i]:d[i];
+}
+// SPEC-END
 function fxState(){
   return {on:$('fxOn').checked,noise:+$('fxNoise').value,boost:+$('fxBoost').value,
     rumble:$('fxRumble').checked,hiss:$('fxHiss').checked,even:$('fxEven').checked,auto:$('fxAuto').checked};
@@ -689,7 +755,9 @@ async function processVoice(raw){
   }
   node.connect(oc.destination);src.start();
   var out=await oc.startRendering();
-  cleanSamples(out.getChannelData(0),out.sampleRate,o.noise,o.boost,o.auto);
+  var ch0=out.getChannelData(0);
+  if(o.noise>0)spectralDenoise(ch0,out.sampleRate,o.noise/100);
+  cleanSamples(ch0,out.sampleRate,Math.round(o.noise*0.6),o.boost,o.auto);
   return out;
 }
 var fxTok=0,fxTimer=0,prevSrc=null;
