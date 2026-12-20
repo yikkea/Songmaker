@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice Song Maker</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="claude:search" content="A free music sequencer in the style of Chrome Music Lab Song Maker. Tap a colorful grid to write a melody and a drum beat, say or type note names like C E G to fill it in, and download the finished song as an MP3. Also called a melody maker or voice note input sequencer.">
+<meta name="claude:search" content="A free music sequencer in the style of Chrome Music Lab Song Maker. Tap a colorful grid to write a melody and a drum beat, record your own voice with the microphone, mix it with the instruments and download the song as an MP3.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap">
 <style>
 /* Layout: one column. Transport on top, scrolling note grid, then voice input, sound settings and export. */
@@ -77,12 +77,13 @@ h2{font-size:16px}
 .settings label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;color:var(--muted)}
 .settings select{height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:500 15px var(--font-body);padding:0 10px}
 @media (prefers-reduced-motion:no-preference){.cell{transition:background .08s}}
+.check{display:flex;gap:10px;align-items:center;font-size:14px}.check input{width:20px;height:20px;accent-color:var(--accent);flex:none}.settings input[type=range]{accent-color:var(--accent);width:100%;min-height:44px}.settings output{color:var(--fg);font-variant-numeric:tabular-nums}
 </style>
 
 </head><body><main class="app">
   <header>
     <h1>Voice Song Maker</h1>
-    <p class="sub">Tap the grid to write a tune and a beat, or say the notes out loud. Download it as an MP3 when you are done.</p>
+    <p class="sub">Tap the grid to write a tune and a beat, then record your own voice over it. Download the whole song as an MP3.</p>
   </header>
 
   <section class="card transport" aria-label="Playback">
@@ -101,16 +102,18 @@ h2{font-size:16px}
   </section>
 
   <section class="card" aria-labelledby="voiceHead">
-    <h2 id="voiceHead">Voice input</h2>
+    <h2 id="voiceHead">Your voice</h2>
     <div class="row wrap">
-      <button id="micBtn" class="btn" type="button">Speak notes</button>
+      <button id="recBtn" class="btn primary" type="button">Record voice</button>
+      <button id="delVoice" class="btn ghost" type="button" disabled>Delete voice</button>
     </div>
-    <form id="noteForm" class="notefield">
-      <label class="sr" for="noteInput">Note names</label>
-      <input id="noteInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="C E G rest A sharp 4">
-      <button class="btn" type="submit">Add</button>
-    </form>
-    <p id="voiceHint" class="hint">Say or type note names and they fill the grid in order, after the last note. Try "C E G rest A sharp 4". Use Clear all to start fresh.</p>
+    <label class="check"><input type="checkbox" id="backing" checked> Play the song while I record (use headphones)</label>
+    <label class="check"><input type="checkbox" id="voiceOn" checked> Include my voice when playing and downloading</label>
+    <div class="settings">
+      <label>Voice volume<input id="voiceVol" type="range" min="0" max="150" value="100"></label>
+      <label>Voice timing <output id="voiceOffOut">0 ms</output><input id="voiceOff" type="range" min="-400" max="400" step="10" value="0"></label>
+    </div>
+    <p id="voiceHint" class="hint">Tap Record voice and sing or talk along with the song. Tap Stop recording when you are done, then press Play to hear everything together. If your voice sounds late, drag Voice timing to the left. A new recording replaces the old one, and it is not saved when you close the page, so download the MP3 first.</p>
     <p id="voiceMsg" class="msg" role="status" aria-live="polite"></p>
   </section>
 
@@ -454,12 +457,17 @@ function tick(){
   if(!playing||ending)return;
   var sd=60/st.tempo/2;
   while(nextTime<ctx.currentTime+0.15){
+    if(curStep===0&&voiceBuf&&voiceOn&&!recording){
+      if(voiceSrc){try{voiceSrc.stop();}catch(e){}}
+      voiceSrc=startVoice(ctx,bus,nextTime);
+      voiceEnd=nextTime+voiceOffsetSec()+voiceBuf.duration;
+    }
     scheduleStep(ctx,bus,curStep,nextTime,sd);
     queue.push({step:curStep,time:nextTime});
     curStep++;nextTime+=sd;
     if(curStep>=nSteps()){
       if(st.loop)curStep=0;
-      else{ending=true;endTime=nextTime+0.7;clearInterval(timer);break;}
+      else{ending=true;endTime=Math.max(nextTime+0.7,voiceEnd+0.2);clearInterval(timer);break;}
     }
   }
 }
@@ -477,7 +485,7 @@ function anim(){
   var now=ctx.currentTime,cur=null;
   while(queue.length&&queue[0].time<=now)cur=queue.shift();
   if(cur)showStep(cur.step);
-  if(ending&&now>=endTime){stopPlay();return;}
+  if(ending&&now>=endTime){var wasRec=recording;stopPlay();if(wasRec)stopRec();return;}
   raf=requestAnimationFrame(anim);
 }
 function stopPlay(){
@@ -487,7 +495,7 @@ function stopPlay(){
   if(playheadEl)playheadEl.hidden=true;
   setPlayUI();
 }
-$('playBtn').addEventListener('click',function(){playing?stopPlay():startPlay();});
+$('playBtn').addEventListener('click',function(){if(recording){stopRec();return;}playing?stopPlay():startPlay();});
 
 /* ---------- Controls ---------- */
 function syncControls(){
@@ -525,50 +533,99 @@ $('scale').addEventListener('change',function(e){changeSetting('scale',e.target.
 $('octaves').addEventListener('change',function(e){changeSetting('octaves',+e.target.value);});
 $('bars').addEventListener('change',function(e){changeSetting('bars',+e.target.value);});
 
-/* ---------- Voice input ---------- */
-var voiceMsg=$('voiceMsg');
-function addFromText(text){
-  var res=parseNotes(text,st.key);
-  if(!res.events.length){
-    setMsg(voiceMsg,'No notes found in "'+String(text).trim()+'". Try "C E G" or "A sharp 4".');
-    return;
-  }
-  stopPlay();pushUndo();
-  var cur=lastUsed()+1,placed=0,cut=false;
-  for(var i=0;i<res.events.length;i++){
-    var e=res.events[i];
-    if(cur>=32){cut=true;break;}
-    if(cur>=nSteps()){st.bars=Math.min(4,Math.ceil((cur+1)/8));ensureSize();}
-    if(!e.rest){
-      var m=snapMidi(e.midi,rows);
-      if(notes[cur].indexOf(m)<0)notes[cur].push(m);
-      placed++;
-    }
-    cur++;
-  }
-  syncControls();buildGrid();save();
-  var msg='Added '+placed+' note'+(placed===1?'':'s')+'.';
-  if(res.ignored)msg+=' Skipped '+res.ignored+' word'+(res.ignored===1?'':'s')+' I did not recognize.';
-  if(cut)msg+=' The grid is full at 4 bars.';
-  setMsg(voiceMsg,msg);
+/* ---------- Your voice ---------- */
+var voiceMsg=$('voiceMsg'),voiceBuf=null,voiceSrc=null,voiceGainNode=null,voiceEnd=0,voiceVol=1,voiceOn=true,voiceOff=0;
+var recording=false,recorder=null,recStream=null,recChunks=[];
+function voiceOffsetSec(){return voiceOff/1000;}
+function startVoice(ac,dest,when){
+  var src=ac.createBufferSource();src.buffer=voiceBuf;
+  var g=ac.createGain();g.gain.value=voiceVol;
+  src.connect(g);g.connect(dest);
+  var t=when+voiceOffsetSec(),skip=0,now=ac.currentTime;
+  if(t<now){skip=now-t;t=now;}
+  if(skip<voiceBuf.duration)src.start(t,skip);
+  if(ac===ctx)voiceGainNode=g;
+  return src;
 }
-$('noteForm').addEventListener('submit',function(e){
-  e.preventDefault();
-  var v=$('noteInput').value;
-  if(!v.trim())return;
-  addFromText(v);$('noteInput').value='';
+function recUI(){
+  $('recBtn').textContent=recording?'Stop recording':'Record voice';
+  $('delVoice').disabled=!voiceBuf||recording;
+}
+function micError(err){
+  var n=err&&err.name;
+  if(n==='NotAllowedError'||n==='SecurityError')return 'Microphone is blocked. Tap the lock icon next to the address, set Microphone to Allow, then reload.';
+  if(n==='NotFoundError')return 'No microphone was found on this device.';
+  if(n==='NotReadableError')return 'Another app is using the microphone. Close it and try again.';
+  return 'Could not open the microphone: '+(err&&err.message||err);
+}
+function decodeAudio(ab){
+  var OAC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+  var oc=new OAC(1,1,44100);
+  return new Promise(function(res,rej){var p=oc.decodeAudioData(ab,res,rej);if(p&&p.then)p.then(res,rej);});
+}
+async function startRec(){
+  if(window.isSecureContext===false){setMsg(voiceMsg,'The microphone only works on a secure (https) page. Open the https link, not a local file.');return;}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.MediaRecorder){setMsg(voiceMsg,'This browser cannot record audio. Try Chrome.');return;}
+  ensureCtx();stopPlay();
+  setMsg(voiceMsg,'Asking for microphone access...');
+  try{recStream=await navigator.mediaDevices.getUserMedia({audio:true});}
+  catch(err){setMsg(voiceMsg,micError(err));return;}
+  var types=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'],mt='';
+  for(var i=0;i<types.length;i++){if(MediaRecorder.isTypeSupported(types[i])){mt=types[i];break;}}
+  recChunks=[];
+  try{recorder=new MediaRecorder(recStream,mt?{mimeType:mt}:undefined);}
+  catch(err){recStream.getTracks().forEach(function(t){t.stop();});setMsg(voiceMsg,'Could not start recording: '+(err&&err.message||err));return;}
+  recorder.ondataavailable=function(e){if(e.data&&e.data.size)recChunks.push(e.data);};
+  recorder.onstart=function(){
+    recording=true;recUI();
+    if($('backing').checked)startPlay();
+    setMsg(voiceMsg,'Recording... tap Stop recording when you are done.');
+  };
+  recorder.onstop=finishRec;
+  recorder.start();
+}
+async function finishRec(){
+  recording=false;
+  if(recStream)recStream.getTracks().forEach(function(t){t.stop();});
+  recUI();
+  var blob=new Blob(recChunks,{type:(recorder&&recorder.mimeType)||'audio/webm'});
+  if(!blob.size){setMsg(voiceMsg,'Nothing was recorded. Try again.');return;}
+  try{
+    var buf=await decodeAudio(await blob.arrayBuffer());
+    if(buf.duration<0.3){setMsg(voiceMsg,'That recording was too short. Try again.');return;}
+    voiceBuf=buf;
+    setMsg(voiceMsg,'Voice added ('+buf.duration.toFixed(1)+' seconds). Press Play to hear it with the song.');
+  }catch(err){setMsg(voiceMsg,'Could not read the recording. Try again.');}
+  recUI();
+}
+function stopRec(){
+  if(recorder&&recorder.state!=='inactive')recorder.stop();
+  stopPlay();
+}
+$('recBtn').addEventListener('click',function(){recording?stopRec():startRec();});
+$('delVoice').addEventListener('click',function(){
+  stopPlay();voiceBuf=null;recUI();setMsg(voiceMsg,'Voice deleted.');
 });
-
+$('voiceOn').addEventListener('change',function(e){voiceOn=e.target.checked;});
+$('voiceVol').addEventListener('input',function(e){
+  voiceVol=e.target.value/100;
+  if(voiceGainNode&&playing)voiceGainNode.gain.value=voiceVol;
+});
+$('voiceOff').addEventListener('input',function(e){
+  voiceOff=+e.target.value;$('voiceOffOut').textContent=voiceOff+' ms';
+});
+recUI();
 
 /* ---------- Export ---------- */
 var exportMsg=$('exportMsg');
 async function renderBuffer(){
-  var sd=60/st.tempo/2,total=nSteps()*sd+1.4,sr=44100;
+  var sd=60/st.tempo/2,vOn=voiceBuf&&voiceOn,total=Math.max(nSteps()*sd,vOn?0.05+voiceOffsetSec()+voiceBuf.duration:0)+1.4,sr=44100;
   var OAC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
   var oc=new OAC(1,Math.ceil(total*sr),sr);
   var m=oc.createGain();m.gain.value=0.85;
   var comp=oc.createDynamicsCompressor();m.connect(comp);comp.connect(oc.destination);
   for(var s=0;s<nSteps();s++)scheduleStep(oc,m,s,0.05+s*sd,sd);
+  if(vOn)startVoice(oc,m,0.05);
   return oc.startRendering();
 }
 function toMp3(buf){
@@ -591,8 +648,9 @@ function recordWebm(){
       ac.resume();
       var dest=ac.createMediaStreamDestination(),m=ac.createGain();
       m.gain.value=0.85;m.connect(dest);
-      var sd=60/st.tempo/2,total=nSteps()*sd+1.2,t0=ac.currentTime+0.1;
+      var sd=60/st.tempo/2,vOn=voiceBuf&&voiceOn,total=Math.max(nSteps()*sd,vOn?voiceOffsetSec()+voiceBuf.duration:0)+1.2,t0=ac.currentTime+0.1;
       for(var s=0;s<nSteps();s++)scheduleStep(ac,m,s,t0+s*sd,sd);
+      if(vOn)startVoice(ac,m,t0);
       var rec=new MediaRecorder(dest.stream),ch=[];
       rec.ondataavailable=function(e){if(e.data&&e.data.size)ch.push(e.data);};
       rec.onstop=function(){ac.close();resolve(new Blob(ch,{type:'audio/webm'}));};
@@ -604,7 +662,7 @@ function recordWebm(){
 $('dlBtn').addEventListener('click',async function(){
   var btn=$('dlBtn');
   if(!dl){setMsg(exportMsg,'Downloads are not available in this view. Open the page in a browser to save the MP3.');return;}
-  var any=notes.some(function(a){return a.length;})||['k','s','h'].some(function(k){return drums[k].some(Boolean);});
+  var any=notes.some(function(a){return a.length;})||['k','s','h'].some(function(k){return drums[k].some(Boolean);})||!!voiceBuf;
   if(!any){setMsg(exportMsg,'Add some notes or a beat first.');return;}
   stopPlay();
   btn.disabled=true;btn.textContent='Preparing...';
@@ -635,73 +693,6 @@ if(!load())exampleSong();
 sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayUI();
 
 
-function makeSpeech(report){
-  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!SR)return null;
-  var rec=null,state='idle',sh=[],ph=[],fh=[];
-  function setState(s,r){state=s;sh.forEach(function(f){f({state:s,reason:r});});}
-  var ERR={
-    'not-allowed':'Microphone is blocked. Tap the lock icon next to the address, set Microphone to Allow, then reload.',
-    'service-not-allowed':'Speech recognition is blocked for this page. Allow the microphone in Chrome site settings, then reload.',
-    'audio-capture':'No microphone was found. Check that another app is not using it.',
-    'network':'Speech recognition needs an internet connection. Check your connection and try again.',
-    'no-speech':'I did not hear anything. Tap Speak notes and try again.',
-    'language-not-supported':'Your browser language is not supported for speech recognition.'
-  };
-  function begin(res,rej){
-    rec=new SR();rec.continuous=true;rec.interimResults=true;rec.lang=navigator.language||'en-US';
-    rec.onstart=function(){setState('listening');res();};
-    rec.onresult=function(e){
-      var interim='';
-      for(var i=e.resultIndex;i<e.results.length;i++){
-        var r=e.results[i];
-        if(r.isFinal)fh.forEach(function(f){f({text:' '+r[0].transcript});});
-        else interim+=r[0].transcript;
-      }
-      ph.forEach(function(f){f({text:interim});});
-    };
-    rec.onerror=function(e){
-      if(e.error==='aborted')return;
-      var m=ERR[e.error]||('Speech recognition error: '+e.error);
-      report(m);
-      rej({code:'upstream_error',message:m});
-    };
-    rec.onend=function(){setState('idle','stopped');};
-    try{rec.start();}catch(err){
-      var m='Could not start speech recognition: '+(err&&err.message||err);
-      report(m);rej({code:'upstream_error',message:m});setState('idle','upstream_error');
-    }
-  }
-  return {
-    start:function(){
-      return new Promise(function(res,rej){
-        if(window.isSecureContext===false){
-          var m='The microphone only works on a secure (https) page. Open the https link, not a local file.';
-          rej({code:'upstream_error',message:m});return;
-        }
-        setState('starting');
-        function fail(err){
-          var m=(err&&err.name==='NotAllowedError')?ERR['not-allowed']:
-                (err&&err.name==='NotFoundError')?ERR['audio-capture']:
-                'Could not open the microphone: '+(err&&err.message||err);
-          setState('idle','not_granted');
-          rej({code:(err&&err.name==='NotAllowedError')?'not_granted':'upstream_error',message:m});
-        }
-        if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
-          navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
-            stream.getTracks().forEach(function(t){t.stop();});
-            begin(res,rej);
-          },fail);
-        }else begin(res,rej);
-      });
-    },
-    stop:function(){if(rec)try{rec.stop();}catch(e){}return Promise.resolve();},
-    active:function(){return state!=='idle';},
-    onState:function(f){sh.push(f);},
-    onPartial:function(f){ph.push(f);},
-    onFinal:function(f){fh.push(f);}
-  };
-}
 function makeDl(){
   return {save:function(o){
     return new Promise(function(res){
@@ -714,37 +705,7 @@ function makeDl(){
     });
   }};
 }
-(async function(){
-  try{
-    if(window.claude&&window.claude.use){
-      dict=await window.claude.use('dictation');
-      dl=await window.claude.use('downloads');
-    }
-  }catch(e){}
-  if(!dict)dict=makeSpeech(function(m){setMsg(voiceMsg,m);});
-  if(!dl)dl=makeDl();
-  var hint=$('voiceHint');
-  if(dict){
-    var mic=$('micBtn');
-    mic.hidden=false;
-    dict.onState(function(e){mic.textContent=e.state==='idle'?'Speak notes':(e.state==='finishing'?'Finishing...':'Listening... tap to stop');});
-    dict.onPartial(function(e){if(e.text)setMsg(voiceMsg,'Hearing: '+e.text);});
-    dict.onFinal(function(e){if(e.text&&e.text.trim())addFromText(e.text);});
-    mic.addEventListener('click',function(){
-      if(dict.active()){dict.stop();return;}
-      dict.start().catch(function(err){
-        var c=err&&err.code;
-        if(c==='not_granted')setMsg(voiceMsg,(err&&err.message)||'Microphone access was declined. You can still type the notes.');
-        else if(c==='rate_limited')setMsg(voiceMsg,'Voice input is busy. Try again in a moment.');
-        else if(c!=='dismissed'&&c!=='stopped')setMsg(voiceMsg,(err&&err.message)||'Voice input is not available right now. Type the notes instead.');
-      });
-    });
-    hint.textContent+=' Tap Speak notes and just talk.';
-  }else{
-    hint.textContent+=' Speaking is not available in this view, so type the notes instead.';
-    $('micBtn').addEventListener('click',function(){setMsg(voiceMsg,'The microphone is not available in this view. Open the page link in Chrome on your phone or computer, or type the notes.');});
-  }
-})();
+dl=makeDl();
 })();
 </script>
 </body></html>
