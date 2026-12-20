@@ -104,7 +104,7 @@ h2{font-size:16px}
   <section class="card" aria-labelledby="voiceHead">
     <h2 id="voiceHead">Voice input</h2>
     <div class="row wrap">
-      <button id="micBtn" class="btn" type="button" hidden>Speak notes</button>
+      <button id="micBtn" class="btn" type="button">Speak notes</button>
     </div>
     <form id="noteForm" class="notefield">
       <label class="sr" for="noteInput">Note names</label>
@@ -661,6 +661,7 @@ sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayU
     hint.textContent+=' Tap Speak notes and just talk.';
   }else{
     hint.textContent+=' Speaking is not available in this view, so type the notes instead.';
+    $('micBtn').addEventListener('click',function(){setMsg(voiceMsg,'The microphone is not available in this view. Open the page link in Chrome on your phone or computer, or type the notes.');});
   }
 })();
 })();
