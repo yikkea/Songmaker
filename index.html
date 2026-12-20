@@ -1,5 +1,4 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
-<title>Voice Song Maker</title>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice Song Maker</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="claude:search" content="A free music sequencer in the style of Chrome Music Lab Song Maker. Tap a colorful grid to write a melody and a drum beat, say or type note names like C E G to fill it in, and download the finished song as an MP3. Also called a melody maker or voice note input sequencer.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap">
@@ -80,7 +79,7 @@ h2{font-size:16px}
 @media (prefers-reduced-motion:no-preference){.cell{transition:background .08s}}
 </style>
 
-<main class="app">
+</head><body><main class="app">
   <header>
     <h1>Voice Song Maker</h1>
     <p class="sub">Tap the grid to write a tune and a beat, or say the notes out loud. Download it as an MP3 when you are done.</p>
@@ -635,6 +634,86 @@ $('dlBtn').addEventListener('click',async function(){
 if(!load())exampleSong();
 sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayUI();
 
+
+function makeSpeech(report){
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR)return null;
+  var rec=null,state='idle',sh=[],ph=[],fh=[];
+  function setState(s,r){state=s;sh.forEach(function(f){f({state:s,reason:r});});}
+  var ERR={
+    'not-allowed':'Microphone is blocked. Tap the lock icon next to the address, set Microphone to Allow, then reload.',
+    'service-not-allowed':'Speech recognition is blocked for this page. Allow the microphone in Chrome site settings, then reload.',
+    'audio-capture':'No microphone was found. Check that another app is not using it.',
+    'network':'Speech recognition needs an internet connection. Check your connection and try again.',
+    'no-speech':'I did not hear anything. Tap Speak notes and try again.',
+    'language-not-supported':'Your browser language is not supported for speech recognition.'
+  };
+  function begin(res,rej){
+    rec=new SR();rec.continuous=true;rec.interimResults=true;rec.lang=navigator.language||'en-US';
+    rec.onstart=function(){setState('listening');res();};
+    rec.onresult=function(e){
+      var interim='';
+      for(var i=e.resultIndex;i<e.results.length;i++){
+        var r=e.results[i];
+        if(r.isFinal)fh.forEach(function(f){f({text:' '+r[0].transcript});});
+        else interim+=r[0].transcript;
+      }
+      ph.forEach(function(f){f({text:interim});});
+    };
+    rec.onerror=function(e){
+      if(e.error==='aborted')return;
+      var m=ERR[e.error]||('Speech recognition error: '+e.error);
+      report(m);
+      rej({code:'upstream_error',message:m});
+    };
+    rec.onend=function(){setState('idle','stopped');};
+    try{rec.start();}catch(err){
+      var m='Could not start speech recognition: '+(err&&err.message||err);
+      report(m);rej({code:'upstream_error',message:m});setState('idle','upstream_error');
+    }
+  }
+  return {
+    start:function(){
+      return new Promise(function(res,rej){
+        if(window.isSecureContext===false){
+          var m='The microphone only works on a secure (https) page. Open the https link, not a local file.';
+          rej({code:'upstream_error',message:m});return;
+        }
+        setState('starting');
+        function fail(err){
+          var m=(err&&err.name==='NotAllowedError')?ERR['not-allowed']:
+                (err&&err.name==='NotFoundError')?ERR['audio-capture']:
+                'Could not open the microphone: '+(err&&err.message||err);
+          setState('idle','not_granted');
+          rej({code:(err&&err.name==='NotAllowedError')?'not_granted':'upstream_error',message:m});
+        }
+        if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
+          navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+            stream.getTracks().forEach(function(t){t.stop();});
+            begin(res,rej);
+          },fail);
+        }else begin(res,rej);
+      });
+    },
+    stop:function(){if(rec)try{rec.stop();}catch(e){}return Promise.resolve();},
+    active:function(){return state!=='idle';},
+    onState:function(f){sh.push(f);},
+    onPartial:function(f){ph.push(f);},
+    onFinal:function(f){fh.push(f);}
+  };
+}
+function makeDl(){
+  return {save:function(o){
+    return new Promise(function(res){
+      var b=o.data instanceof Blob?o.data:new Blob([o.data]);
+      var a=document.createElement('a');
+      a.href=URL.createObjectURL(b);a.download=o.filename;
+      document.body.appendChild(a);a.click();
+      setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},1000);
+      res({status:'saved'});
+    });
+  }};
+}
 (async function(){
   try{
     if(window.claude&&window.claude.use){
@@ -642,6 +721,8 @@ sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayU
       dl=await window.claude.use('downloads');
     }
   }catch(e){}
+  if(!dict)dict=makeSpeech(function(m){setMsg(voiceMsg,m);});
+  if(!dl)dl=makeDl();
   var hint=$('voiceHint');
   if(dict){
     var mic=$('micBtn');
@@ -653,9 +734,9 @@ sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayU
       if(dict.active()){dict.stop();return;}
       dict.start().catch(function(err){
         var c=err&&err.code;
-        if(c==='not_granted')setMsg(voiceMsg,'Microphone access was declined. You can still type the notes.');
+        if(c==='not_granted')setMsg(voiceMsg,(err&&err.message)||'Microphone access was declined. You can still type the notes.');
         else if(c==='rate_limited')setMsg(voiceMsg,'Voice input is busy. Try again in a moment.');
-        else if(c!=='dismissed'&&c!=='stopped')setMsg(voiceMsg,'Voice input is not available right now. Type the notes instead.');
+        else if(c!=='dismissed'&&c!=='stopped')setMsg(voiceMsg,(err&&err.message)||'Voice input is not available right now. Type the notes instead.');
       });
     });
     hint.textContent+=' Tap Speak notes and just talk.';
@@ -666,5 +747,4 @@ sanitize();ensureSize();calcRows();snapAll();syncControls();buildGrid();setPlayU
 })();
 })();
 </script>
-
 </body></html>
